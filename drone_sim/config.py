@@ -51,4 +51,8 @@ class SimulationConfig:
     allow_diagonal: bool = True
     random_seed: int = 42
     dsa_change_probability: float = 0.8
+    dsa_iterations_per_step: int = 5
     output_prefix: str = "simulation_output"
+    # Optional separate seed for allocation randomness (TaskAllocator). If None,
+    # the main `random_seed` is used for both environment and allocator.
+    allocator_seed: int | None = None

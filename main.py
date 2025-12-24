@@ -37,6 +37,12 @@ def parse_args() -> argparse.Namespace:
         help="Task allocation algorithm to use, or 'all' to run all four on the same scenario",
     )
     parser.add_argument(
+        "--dsa-iterations-per-step",
+        type=int,
+        default=5,
+        help="Number of internal DSA iterations to run per simulation time step",
+    )
+    parser.add_argument(
         "--no-diagonal",
         action="store_true",
         help="If set, drones move only up/down/left/right (no diagonals)",
@@ -79,6 +85,7 @@ def main() -> None:
             allow_diagonal=not args.no_diagonal,
             random_seed=args.seed,
             dsa_change_probability=args.dsa_change_prob,
+            dsa_iterations_per_step=args.dsa_iterations_per_step,
             output_prefix=args.output_prefix,
         )
         run_all_algorithms_for_scenario(
@@ -101,6 +108,8 @@ def main() -> None:
         allow_diagonal=not args.no_diagonal,
         random_seed=args.seed,
         dsa_change_probability=args.dsa_change_prob,
+    dsa_iterations_per_step=args.dsa_iterations_per_step,
+
         output_prefix=args.output_prefix,
     )
 

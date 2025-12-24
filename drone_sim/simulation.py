@@ -7,7 +7,7 @@ import random
 import csv
 from pathlib import Path
 
-from .config import SimulationConfig
+from .config import SimulationConfig, AlgorithmType
 from .grid import Grid, Position
 from .entities import Store, Drone, Region, DronePhase, Package
 from .dsa import TaskAllocator
@@ -27,14 +27,20 @@ class SimulationMetrics:
 
 
 class Simulation:
-    """Main simulation class (synchronous, discrete time steps)."""
+    """Main simulation class using an event-driven (continuous-time) loop.
+
+    Drones move at speed 1.0 distance unit per time unit. `step()` advances
+    simulation time to the next event (the next drone arrival to its target)
+    and runs the allocator at that exact (possibly fractional) time.
+    """
 
     def __init__(self, config: SimulationConfig):
         self.config = config
         self.rng = random.Random(config.random_seed)
         self.grid = Grid(config.grid_size)
 
-        self.time: int = 0
+        # simulation time is continuous now (float)
+        self.time: float = 0.0
         self.next_package_id: int = 0
 
         self.stores: Dict[int, Store] = {}
@@ -128,8 +134,11 @@ class Simulation:
 
     # ---------------- Core simulation logic ----------------
 
-    def _generate_new_packages(self) -> None:
-        """Randomly generate new packages at stores according to a Bernoulli process."""
+    def _generate_new_packages_at_integer_time(self, t: int) -> None:
+        """Generate package arrivals for integer time t (Bernoulli per store).
+
+        We keep arrivals tied to integer time-steps to preserve original arrival model.
+        """
         for store in self.stores.values():
             if self.rng.random() < self.config.package_arrival_prob:
                 client_pos = Position(
@@ -140,48 +149,115 @@ class Simulation:
                     id=self.next_package_id,
                     store_id=store.id,
                     client_position=client_pos,
-                    arrival_time=self.time,
+                    arrival_time=float(t),
                 )
                 self.next_package_id += 1
                 store.enqueue(pkg)
                 self.all_packages.append(pkg)
 
-    def _move_and_process_drones(self) -> None:
+    def _advance_time_to(self, next_time: float) -> None:
+        """Advance all drones positions linearly to `next_time`.
+
+        Drones move at speed 1.0 along straight line to their `target_position`.
+        Update `time_active_steps` by adding moving duration.
+        """
+        if next_time <= self.time:
+            return
+        dt = next_time - self.time
+        # Move each drone proportionally (distance = min(speed*dt, remaining_distance))
         for drone in self.drones.values():
             if drone.phase == DronePhase.IDLE or drone.target_position is None:
                 continue
+            # remaining distance
+            rem = drone.position.distance_to(drone.target_position)
+            move_dist = min(rem, dt)  # speed=1.0
+            if move_dist <= 0:
+                continue
+            # direction vector
+            tx = drone.target_position.x - drone.position.x
+            ty = drone.target_position.y - drone.position.y
+            norm = (tx * tx + ty * ty) ** 0.5
+            if norm == 0:
+                continue
+            ux = tx / norm
+            uy = ty / norm
+            new_x = drone.position.x + ux * move_dist
+            new_y = drone.position.y + uy * move_dist
+            drone.position = self.grid.clamp(Position(new_x, new_y))
+            # accumulate active time proportionally to the actual movement
+            drone.time_active_steps += move_dist
 
-            # Move one step towards target
-            new_pos = drone.position.step_towards(
-                drone.target_position, allow_diagonal=self.config.allow_diagonal
-            )
-            new_pos = self.grid.clamp(new_pos)
+    def step(self) -> None:
+        """Advance simulation to the next event (next drone arrival or next integer time).
 
-            if new_pos != drone.position:
-                drone.time_active_steps += 1
+        Process package arrivals that occur at integer times crossed, then advance
+        to the next event, handle pickups/deliveries, and run the allocator at the
+        exact event time (which may be fractional).
+        """
+        # Keep previous time to compute durations (dt) correctly when
+        # accumulating time-weighted metrics (e.g., queue length).
+        prev_time = self.time
 
-            drone.position = new_pos
+        # If this is the very first step (time==0), run allocator now so that
+        # external code that pre-populated packages (e.g. `small_example.py`) will
+        # see an initial DSA assignment.
+        if self.time == 0.0:
+            self.allocator.perform_step(self.drones, self.stores, self.time)
 
-            # Check arrival
-            if drone.position == drone.target_position:
+        # 1) Determine next integer time to process package arrivals
+        next_int = int(self.time) + 1
+
+        # 2) Determine next drone arrival time (current_time + distance to target)
+        next_arrival_time = float('inf')
+        for d in self.drones.values():
+            if d.target_position is None or d.phase == DronePhase.IDLE:
+                continue
+            rem = d.position.distance_to(d.target_position)
+            arrival_t = self.time + rem
+            if arrival_t < next_arrival_time:
+                next_arrival_time = arrival_t
+
+        # 3) Decide next event time
+        next_time = min(next_int, next_arrival_time)
+
+        if next_time == float('inf'):
+            # Nothing to advance; just advance to next integer
+            next_time = next_int
+
+        # 4) Generate package arrivals at integer times between self.time and next_time (exclusive of self.time)
+        t_start = int(self.time)
+        t_end = int(next_time)
+        for t in range(t_start + 1, t_end + 1):
+            self._generate_new_packages_at_integer_time(t)
+
+        # 5) Advance drones positions to next_time
+        self._advance_time_to(next_time)
+        self.time = next_time
+
+        # 6) After movement, process arrivals for drones that reached their targets at this time
+        for drone in list(self.drones.values()):
+            if drone.target_position is None:
+                continue
+            if abs(drone.position.distance_to(drone.target_position)) <= 1e-6:
+                # drone arrived exactly at target
                 if drone.phase == DronePhase.TO_STORE:
                     store = self.stores[drone.current_store_target_id]  # type: ignore[arg-type]
                     pkg = store.dequeue()
                     if pkg is not None:
-                        pkg.pickup_time = self.time
+                        pkg.pickup_time = float(self.time)
+                        pkg.picked_up_by_drone_id = drone.id
                         drone.current_package = pkg
                         drone.phase = DronePhase.TO_CLIENT
                         drone.target_position = pkg.client_position
-                        drone.intended_store_id = None  # no longer heading to the store
+                        drone.intended_store_id = None
                     else:
-                        # No package waiting (could happen if another drone took it)
                         drone.phase = DronePhase.IDLE
                         drone.current_store_target_id = None
                         drone.target_position = None
                         drone.intended_store_id = None
                 elif drone.phase == DronePhase.TO_CLIENT and drone.current_package is not None:
                     pkg = drone.current_package
-                    pkg.delivery_time = self.time
+                    pkg.delivery_time = float(self.time)
                     pkg.delivered_by_drone_id = drone.id
                     drone.delivered_packages.append(pkg)
                     drone.current_package = None
@@ -189,27 +265,31 @@ class Simulation:
                     drone.current_store_target_id = None
                     drone.target_position = None
                     drone.intended_store_id = None
+                    # mark that at least one delivery completed at this event time
+                    any_delivery = True
 
-    def step(self) -> None:
-        """Perform a single simulation time step."""
-        self.time += 1
-
-        # 1. New packages arrive
-        self._generate_new_packages()
-
-        # 2. Accumulate queue length metric
+        # 7) Update queue length metric (integral approximation: assume queue length constant during interval)
         total_queue_len = sum(len(store.queue) for store in self.stores.values())
-        self._cum_queue_length += total_queue_len
+        # weight by dt = time elapsed during this step
+        dt = next_time - prev_time
+        if dt < 0:
+            dt = 0.0
+        # approximate integral of queue length over time by adding (queue_len * dt)
+        self._cum_queue_length += total_queue_len * dt
 
-        # 3. Move drones and process arrivals (pickups / deliveries)
-        self._move_and_process_drones()
-
-        # 4. Run task allocation (DSA or greedy) to assign new tasks to idle drones
-        self.allocator.perform_step(self.drones, self.stores, self.time)
+        # 8) Run task allocation only at simulation start (time==0) or when at least
+        # one delivery completed during this event. This matches the requested
+        # behavior: run DSA at beginning and when a drone finishes a delivery.
+        if prev_time == 0.0:
+            self.allocator.perform_step(self.drones, self.stores, next_time)
+        else:
+            if 'any_delivery' in locals() and any_delivery:
+                self.allocator.perform_step(self.drones, self.stores, next_time)
 
     def run(self) -> SimulationMetrics:
         """Run the simulation for `max_time` steps and return metrics."""
-        for _ in range(self.config.max_time):
+        # Run until `max_time` (continuous). Use step() which advances to next event.
+        while self.time < float(self.config.max_time):
             self.step()
 
         # Aggregate delivered packages
@@ -368,6 +448,7 @@ class Simulation:
                     "client_y",
                     "arrival_time",
                     "pickup_time",
+                    "picked_up_by_drone_id",
                     "delivery_time",
                     "delivered_by_drone_id",
                     "waiting_time_until_pickup",
@@ -401,6 +482,7 @@ class Simulation:
                         p.client_position.y,
                         p.arrival_time,
                         p.pickup_time if p.pickup_time is not None else "",
+                        p.picked_up_by_drone_id if p.picked_up_by_drone_id is not None else "",
                         p.delivery_time if p.delivery_time is not None else "",
                         p.delivered_by_drone_id if p.delivered_by_drone_id is not None else "",
                         waiting_time if waiting_time is not None else "",
@@ -408,3 +490,100 @@ class Simulation:
                         self.config.algorithm.value,
                     ]
                 )
+
+        # --- Decisions log (all algorithms) ---
+        decisions_path = base_dir / f"{base_stem}_decisions.csv"
+        with decisions_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "time",
+                "iteration",
+                "drone_id",
+                "store_id",
+                "utility",
+                "selected_store_id",
+                "changed",
+                "current_intended_store",
+                "eta",
+            ])
+            for rec in self.allocator.decision_log:
+                writer.writerow([
+                    rec.get("time"),
+                    rec.get("iteration"),
+                    rec.get("drone_id"),
+                    rec.get("store_id"),
+                    f"{rec.get('utility'):.6f}" if rec.get('utility') is not None else "",
+                    rec.get("selected_store_id") if rec.get("selected_store_id") is not None else "",
+                    rec.get("changed"),
+                    rec.get("current_intended_store"),
+                    f"{rec.get('eta'):.6f}" if rec.get('eta') is not None else "",
+                ])
+
+        # --- Summary (per-run) ---
+        # Recompute aggregated metrics from current state (similar to run())
+        all_delivered = [pkg for d in self.drones.values() for pkg in d.delivered_packages]
+        total_delivered = len(all_delivered)
+        if total_delivered > 0:
+            delivery_times = [
+                (pkg.delivery_time - pkg.arrival_time)
+                for pkg in all_delivered
+                if pkg.delivery_time is not None
+            ]
+            avg_delivery_time = sum(delivery_times) / len(delivery_times)
+            avg_waiting_to_client = avg_delivery_time
+            max_waiting_to_client = max(delivery_times)
+            last_delivery_time = max(pkg.delivery_time for pkg in all_delivered if pkg.delivery_time is not None)
+        else:
+            avg_delivery_time = 0.0
+            avg_waiting_to_client = 0.0
+            max_waiting_to_client = 0.0
+            last_delivery_time = 0.0
+
+        if self.time > 0 and self.drones:
+            avg_drone_utilization = sum(d.time_active_steps / self.time for d in self.drones.values()) / len(self.drones)
+        else:
+            avg_drone_utilization = 0.0
+
+        if self.time > 0:
+            avg_store_queue_length = self._cum_queue_length / self.time
+        else:
+            avg_store_queue_length = 0.0
+
+        summary_path = base_dir / f"{base_stem}_summary.csv"
+        with summary_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "allocator_seed",
+                "algorithm",
+                "grid_size",
+                "num_stores",
+                "drones_per_region",
+                "max_time",
+                "package_arrival_prob",
+                "total_delivered",
+                "avg_delivery_time",
+                "avg_waiting_to_client",
+                "max_waiting_to_client",
+                "last_delivery_time",
+                "avg_drone_utilization",
+                "avg_store_queue_length",
+                "num_packages_generated",
+            ])
+            writer.writerow([
+                getattr(self.config, "allocator_seed", ""),
+                self.config.algorithm.value,
+                self.config.grid_size,
+                self.config.num_stores,
+                self.config.drones_per_region,
+                self.config.max_time,
+                self.config.package_arrival_prob,
+                total_delivered,
+                f"{avg_delivery_time:.6f}",
+                f"{avg_waiting_to_client:.6f}",
+                f"{max_waiting_to_client:.6f}",
+                f"{last_delivery_time:.6f}",
+                f"{avg_drone_utilization:.6f}",
+                f"{avg_store_queue_length:.6f}",
+                len(self.all_packages),
+            ])
+

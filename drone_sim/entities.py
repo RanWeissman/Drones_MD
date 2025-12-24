@@ -18,6 +18,7 @@ class Package:
     pickup_time: Optional[int] = None
     delivery_time: Optional[int] = None
     delivered_by_drone_id: Optional[int] = None
+    picked_up_by_drone_id: Optional[int] = None
 
 
 @dataclass
@@ -65,10 +66,11 @@ class Drone:
     target_position: Optional[Position] = None
 
     delivered_packages: List[Package] = field(default_factory=list)
-    message_box: Dict[int, Optional[int]] = field(default_factory=dict)  # neighbor_id -> intended_store_id
+    # neighbor_id -> Optional[(int store_id, float eta_to_store)]
+    message_box: Dict[int, Optional[tuple]] = field(default_factory=dict)
     intended_store_id: Optional[int] = None
 
-    time_active_steps: int = 0
+    time_active_steps: float = 0.0  # Allow fractional active time when simulation runs continuously
 
 
 @dataclass
